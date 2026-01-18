@@ -1,278 +1,136 @@
 """
-Smart Trading Strategy Backtester - Core Engine
-Day 1-2: Data fetching, strategy implementation, and basic backtesting
-""" 
+Backtester Core (Simplified)
+- Yahoo Finance data
+- MA crossover + RSI mean reversion signals
+- Vectorized long-only backtest with costs/slippage
+- Basic metrics (Sharpe + MaxDD + CAGR etc.)
+"""
 
 import yfinance as yf
 import pandas as pd
 import numpy as np
-from datetime import datetime, timedelta
+
+TRADING_DAYS = 252
+
 
 class TradingBacktester:
-    """
-    Core backtesting engine with transaction costs and position sizing
-    """
-    
-    def __init__(self, ticker, start_date, end_date, initial_capital=100000):
-        """
-        Initialize backtester with stock data
-        
-        Args:
-            ticker: Stock symbol (e.g., 'AAPL', 'MSFT')
-            start_date: Start date for backtesting (YYYY-MM-DD)
-            end_date: End date for backtesting (YYYY-MM-DD)
-            initial_capital: Starting portfolio value in dollars
-        """
+    def __init__(self, ticker, start_date, end_date, initial_capital=100000,
+                 transaction_cost=0.001, slippage=0.0005):
         self.ticker = ticker
         self.start_date = start_date
         self.end_date = end_date
-        self.initial_capital = initial_capital
-        self.transaction_cost = 0.001  # 0.1% per trade
-        self.slippage = 0.0005  # 0.05% slippage
-        
-        # Fetch data
-        print(f"📊 Fetching data for {ticker}...")
+        self.initial_capital = float(initial_capital)
+        self.transaction_cost = float(transaction_cost)
+        self.slippage = float(slippage)
+
         self.data = self._fetch_data()
-        print(f"✅ Loaded {len(self.data)} trading days")
-        
-    def _fetch_data(self):
-        """Fetch historical stock data from Yahoo Finance"""
-        stock = yf.Ticker(self.ticker)
-        data = stock.history(start=self.start_date, end=self.end_date)
-        
-        if data.empty:
-            raise ValueError(f"No data found for {self.ticker}")
-        
-        return data
-    
-    def calculate_moving_average_signals(self, short_window=50, long_window=200):
-        """
-        Moving Average Crossover Strategy
-        Buy when short MA crosses above long MA
-        Sell when short MA crosses below long MA
-        
-        Financial Concepts: Trend Following, Golden Cross, Death Cross
-        """
-        df = self.data.copy()
-        
-        # Calculate moving averages
-        df['MA_Short'] = df['Close'].rolling(window=short_window).mean()
-        df['MA_Long'] = df['Close'].rolling(window=long_window).mean()
-        
-        # Generate signals
-        df['MA_Signal'] = 0
-        df.loc[df['MA_Short'] > df['MA_Long'], 'MA_Signal'] = 1  # Buy signal
-        df.loc[df['MA_Short'] < df['MA_Long'], 'MA_Signal'] = -1  # Sell signal
-        
-        # Detect crossovers (actual trade triggers)
-        df['MA_Position'] = df['MA_Signal'].diff()
-        
+
+    def _fetch_data(self) -> pd.DataFrame:
+        df = yf.download(
+            self.ticker,
+            start=self.start_date,
+            end=self.end_date,
+            progress=False,
+            auto_adjust=False
+        )
+        if df is None or df.empty:
+            raise ValueError(f"No data found for ticker: {self.ticker}")
+        df = df.dropna()
         return df
-    
-    def calculate_rsi_signals(self, period=14, oversold=30, overbought=70):
-        """
-        RSI Mean Reversion Strategy
-        Buy when RSI < oversold threshold (stock is oversold)
-        Sell when RSI > overbought threshold (stock is overbought)
-        
-        Financial Concepts: Mean Reversion, Relative Strength Index, Momentum Oscillators
-        """
+
+    # ---------------- Signals ----------------
+    def calculate_moving_average_signals(self, short_window=50, long_window=200) -> pd.DataFrame:
         df = self.data.copy()
-        
-        # Calculate price changes
-        delta = df['Close'].diff()
-        
-        # Separate gains and losses
-        gain = delta.where(delta > 0, 0)
-        loss = -delta.where(delta < 0, 0)
-        
-        # Calculate average gain and loss
-        avg_gain = gain.rolling(window=period).mean()
-        avg_loss = loss.rolling(window=period).mean()
-        
-        # Calculate RS and RSI
-        rs = avg_gain / avg_loss
-        df['RSI'] = 100 - (100 / (1 + rs))
-        
-        # Generate signals
-        df['RSI_Signal'] = 0
-        df.loc[df['RSI'] < oversold, 'RSI_Signal'] = 1  # Buy signal (oversold)
-        df.loc[df['RSI'] > overbought, 'RSI_Signal'] = -1  # Sell signal (overbought)
-        
+        df["MA_Short"] = df["Close"].rolling(short_window).mean()
+        df["MA_Long"] = df["Close"].rolling(long_window).mean()
+
+        # long-only position: 1 when short > long else 0
+        df["Position"] = (df["MA_Short"] > df["MA_Long"]).astype(int)
+
+        # For plotting "signals": buy when 0->1, sell when 1->0
+        df["Trade_Signal"] = df["Position"].diff().fillna(0)  # +1 buy, -1 sell
         return df
-    
-    def backtest_strategy(self, signals_df, signal_column, position_size=1.0):
-        """
-        Execute backtest with transaction costs and position sizing
-        
-        Args:
-            signals_df: DataFrame with signals
-            signal_column: Column name containing signals
-            position_size: Fraction of capital to use per trade (0.0-1.0)
-        
-        Financial Concepts: Position Sizing, Transaction Costs, Slippage
-        """
+
+    def calculate_rsi_signals(self, period=14, oversold=30, overbought=70) -> pd.DataFrame:
+        df = self.data.copy()
+
+        delta = df["Close"].diff()
+        gain = delta.clip(lower=0)
+        loss = (-delta).clip(lower=0)
+
+        avg_gain = gain.rolling(period).mean()
+        avg_loss = loss.rolling(period).mean()
+        rs = avg_gain / avg_loss.replace(0, np.nan)
+        df["RSI"] = 100 - (100 / (1 + rs))
+
+        # long-only: enter if RSI < oversold, exit if RSI > overbought
+        in_pos = False
+        positions = []
+        for rsi in df["RSI"].fillna(50):
+            if (not in_pos) and (rsi < oversold):
+                in_pos = True
+            elif in_pos and (rsi > overbought):
+                in_pos = False
+            positions.append(1 if in_pos else 0)
+
+        df["Position"] = positions
+        df["Trade_Signal"] = pd.Series(positions, index=df.index).diff().fillna(0)  # +1 buy, -1 sell
+        return df
+
+    # ---------------- Backtest ----------------
+    def backtest_strategy(self, signals_df: pd.DataFrame, position_col="Position") -> pd.DataFrame:
         df = signals_df.copy()
-        
-        # Initialize tracking variables
-        portfolio_value = self.initial_capital
-        cash = self.initial_capital
-        shares = 0
-        portfolio_values = []
-        
-        for i in range(len(df)):
-            current_price = df['Close'].iloc[i]
-            signal = df[signal_column].iloc[i]
-            
-            # Buy signal
-            if signal == 1 and shares == 0 and i > 0:
-                # Calculate shares to buy
-                invest_amount = cash * position_size
-                # Apply slippage (buy at slightly higher price)
-                effective_price = current_price * (1 + self.slippage)
-                shares_to_buy = invest_amount / effective_price
-                transaction_fee = invest_amount * self.transaction_cost
-                
-                shares = shares_to_buy
-                cash = cash - invest_amount - transaction_fee
-            
-            # Sell signal
-            elif signal == -1 and shares > 0:
-                # Apply slippage (sell at slightly lower price)
-                effective_price = current_price * (1 - self.slippage)
-                sell_amount = shares * effective_price
-                transaction_fee = sell_amount * self.transaction_cost
-                
-                cash = cash + sell_amount - transaction_fee
-                shares = 0
-            
-            # Calculate current portfolio value
-            portfolio_value = cash + (shares * current_price)
-            portfolio_values.append(portfolio_value)
-        
-        df['Portfolio_Value'] = portfolio_values
-        df['Strategy_Returns'] = df['Portfolio_Value'].pct_change()
-        
+
+        df["Asset_Return"] = df["Close"].pct_change().fillna(0.0)
+
+        pos = df[position_col].fillna(0).astype(float)
+        pos_prev = pos.shift(1).fillna(0)
+
+        # strategy return = yesterday position * today's asset return
+        strat_ret = pos_prev * df["Asset_Return"]
+
+        # cost/slippage applied on turnover days (entry/exit)
+        turnover = (pos - pos_prev).abs()  # 1 on buy or sell
+        cost = turnover * self.transaction_cost
+        slip = turnover * self.slippage
+
+        df["Strategy_Returns"] = strat_ret - cost - slip
+        df["Portfolio_Value"] = self.initial_capital * (1 + df["Strategy_Returns"]).cumprod()
+
         return df
-    
-    def calculate_buy_and_hold(self):
-        """
-        Calculate buy-and-hold benchmark performance
-        
-        Financial Concepts: Passive Investing, Benchmark Comparison
-        """
+
+    def calculate_buy_and_hold(self) -> pd.DataFrame:
         df = self.data.copy()
-        
-        # Buy at first available price
-        first_price = df['Close'].iloc[0]
-        shares = self.initial_capital / first_price
-        
-        # Calculate portfolio value over time
-        df['BH_Portfolio_Value'] = shares * df['Close']
-        df['BH_Returns'] = df['BH_Portfolio_Value'].pct_change()
-        
+        df["BH_Returns"] = df["Close"].pct_change().fillna(0.0)
+        df["BH_Portfolio_Value"] = self.initial_capital * (1 + df["BH_Returns"]).cumprod()
         return df
-    
-    def calculate_metrics(self, portfolio_values, returns):
-        """
-        Calculate key performance metrics
-        
-        Financial Concepts: Sharpe Ratio, Maximum Drawdown, CAGR, Volatility
-        """
-        # Total Return
-        total_return = (portfolio_values.iloc[-1] / self.initial_capital - 1) * 100
-        
-        # CAGR (Compound Annual Growth Rate)
-        n_years = len(portfolio_values) / 252  # 252 trading days per year
-        cagr = (((portfolio_values.iloc[-1] / self.initial_capital) ** (1/n_years)) - 1) * 100
-        
-        # Volatility (annualized)
-        volatility = returns.std() * np.sqrt(252) * 100
-        
-        # Sharpe Ratio (assuming 2% risk-free rate)
-        risk_free_rate = 0.02
-        excess_returns = returns - (risk_free_rate / 252)
-        sharpe_ratio = (excess_returns.mean() / returns.std()) * np.sqrt(252) if returns.std() != 0 else 0
-        
-        # Maximum Drawdown
-        cumulative = (1 + returns).cumprod()
-        running_max = cumulative.expanding().max()
-        drawdown = (cumulative - running_max) / running_max
-        max_drawdown = drawdown.min() * 100
-        
+
+    # ---------------- Metrics ----------------
+    def calculate_metrics(self, portfolio_values: pd.Series, returns: pd.Series) -> dict:
+        pv = portfolio_values.dropna()
+        r = returns.dropna()
+
+        total_return = (pv.iloc[-1] / pv.iloc[0]) - 1
+        years = len(pv) / TRADING_DAYS
+        cagr = (1 + total_return) ** (1 / years) - 1 if years > 0 else 0.0
+
+        vol = r.std() * np.sqrt(TRADING_DAYS)
+
+        # sharpe with 2% rf
+        rf = 0.02
+        excess = r - (rf / TRADING_DAYS)
+        sharpe = (excess.mean() / r.std()) * np.sqrt(TRADING_DAYS) if r.std() != 0 else 0.0
+
+        # max drawdown (on equity curve)
+        peak = pv.cummax()
+        dd = (pv / peak) - 1.0
+        max_dd = dd.min()
+
         return {
-            'Total Return (%)': round(total_return, 2),
-            'CAGR (%)': round(cagr, 2),
-            'Volatility (%)': round(volatility, 2),
-            'Sharpe Ratio': round(sharpe_ratio, 2),
-            'Max Drawdown (%)': round(max_drawdown, 2),
-            'Final Value ($)': round(portfolio_values.iloc[-1], 2)
+            "Total Return (%)": round(total_return * 100, 2),
+            "CAGR (%)": round(cagr * 100, 2),
+            "Volatility (%)": round(vol * 100, 2),
+            "Sharpe Ratio": round(float(sharpe), 2),
+            "Max Drawdown (%)": round(float(max_dd) * 100, 2),
+            "Final Value ($)": round(float(pv.iloc[-1]), 2),
         }
-
-
-def test_backtester():
-    """
-    Test function to verify the backtester works correctly
-    """
-    print("=" * 60)
-    print("🚀 TRADING BACKTESTER - INITIAL SETUP TEST")
-    print("=" * 60)
-    
-    # Setup parameters
-    ticker = "MSFT"
-    end_date = datetime.now()
-    start_date = end_date - timedelta(days=365*3)  # 3 years of data
-    
-    # Initialize backtester
-    bt = TradingBacktester(
-        ticker=ticker,
-        start_date=start_date.strftime('%Y-%m-%d'),
-        end_date=end_date.strftime('%Y-%m-%d'),
-        initial_capital=100000
-    )
-    
-    print("\n" + "=" * 60)
-    print("📈 TESTING MOVING AVERAGE STRATEGY")
-    print("=" * 60)
-    
-    # Test MA strategy
-    ma_data = bt.calculate_moving_average_signals(short_window=50, long_window=200)
-    ma_results = bt.backtest_strategy(ma_data, 'MA_Signal', position_size=0.95)
-    ma_metrics = bt.calculate_metrics(ma_results['Portfolio_Value'], ma_results['Strategy_Returns'])
-    
-    print("\n📊 Moving Average Crossover Results:")
-    for metric, value in ma_metrics.items():
-        print(f"  • {metric}: {value}")
-    
-    print("\n" + "=" * 60)
-    print("📉 TESTING RSI STRATEGY")
-    print("=" * 60)
-    
-    # Test RSI strategy
-    rsi_data = bt.calculate_rsi_signals(period=14, oversold=30, overbought=70)
-    rsi_results = bt.backtest_strategy(rsi_data, 'RSI_Signal', position_size=0.95)
-    rsi_metrics = bt.calculate_metrics(rsi_results['Portfolio_Value'], rsi_results['Strategy_Returns'])
-    
-    print("\n📊 RSI Mean Reversion Results:")
-    for metric, value in rsi_metrics.items():
-        print(f"  • {metric}: {value}")
-    
-    print("\n" + "=" * 60)
-    print("🎯 TESTING BUY & HOLD BENCHMARK")
-    print("=" * 60)
-    
-    # Test Buy & Hold
-    bh_data = bt.calculate_buy_and_hold()
-    bh_metrics = bt.calculate_metrics(bh_data['BH_Portfolio_Value'], bh_data['BH_Returns'])
-    
-    print("\n📊 Buy & Hold Results:")
-    for metric, value in bh_metrics.items():
-        print(f"  • {metric}: {value}")
-    
-    print("\n" + "=" * 60)
-    print("✅ BACKTESTER CORE ENGINE TEST COMPLETE!")
-    print("=" * 60)
-
-# Run the test
-if __name__ == "__main__":
-    test_backtester()
